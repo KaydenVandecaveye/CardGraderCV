@@ -12,6 +12,7 @@ __pycache__/
 
 # data
 data/psa_listings.csv
+data/cert_results.csv
 data/images/
 
 # OS junk
