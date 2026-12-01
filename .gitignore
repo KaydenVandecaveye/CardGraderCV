@@ -1,0 +1,17 @@
+# Secrets
+.env
+
+# Virtual environment
+.venv/
+
+# Notebook / Python junk
+.ipynb_checkpoints/
+__pycache__/
+*.pyc
+
+# Your scraped data
+psa_listings.csv
+images/
+
+# OS junk
+.DS_Store
