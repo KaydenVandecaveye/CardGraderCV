@@ -8,10 +8,11 @@
 .ipynb_checkpoints/
 __pycache__/
 *.pyc
+.vscode
 
-# Your scraped data
-psa_listings.csv
-images/
+# data
+data/psa_listings.csv
+data/images/
 
 # OS junk
 .DS_Store
