@@ -11,7 +11,7 @@ This repo contains the data collection and model development for a Pokemon card 
 
 ### Card and corner crops
 
-The last cells of `data/image_preprocessing.ipynb` go through `data/updated_cert_results.csv`, skip every row whose status isn't `keep`, and crop each card out of its slab using `data/card_crops.py`. The crops go to `data/images/processed/<listing folder>/`:
+The last cells of `data/image_preprocessing.ipynb` go through `data/updated_cert_results.csv`, skip every row whose status isn't `keep`, and crop each card out of its slab using `src/card_crops.py`. The crops go to `data/images/processed/<listing folder>/`:
 
 - `front_card.jpg`, `back_card.jpg`: the card, flattened to 630x880 (63:88)
 - `{front,back}_{tl,tr,br,bl}.jpg`: the four corners, 224x224 (a square 15% of the card's width)
