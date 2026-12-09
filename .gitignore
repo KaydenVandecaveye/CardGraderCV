@@ -19,3 +19,7 @@ data/images/
 
 # OS junk
 .DS_Store
+# training outputs
+runs/
+*.pt
+data/splits.csv
