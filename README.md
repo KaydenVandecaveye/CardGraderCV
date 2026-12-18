@@ -40,15 +40,40 @@ To run on Google Colab:
 
 ### Grading your own card
 
-Take a photo of the front and one of the back, then use the web page or the command line:
+Take a photo of the front and one of the back of a card, and get a predicted PSA grade. You don't need the dataset, the eBay keys or Tesseract for this, only a trained model.
+
+**Setup** (once). You need Python 3.10 or newer; check with `python3 --version`. The one that comes with macOS is 3.9, so install a newer one (e.g. `brew install python@3.12`) and use `python3.12` in step 2.
+
+1. Get the code. Until it's merged into `main`, it's on the `prediction-pipeline` branch:
+
+   ```bash
+   git fetch origin
+   git switch prediction-pipeline
+   ```
+
+2. Create and activate a venv in the project root (skip creating it if you already have one), then install the dependencies:
+
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate          # Windows: .venv\Scripts\activate
+   pip install -r requirements.txt
+   ```
+
+3. Get a trained model. `runs/` isn't in git, so either train one (see above) or ask a teammate for their `best.pt` (about 90 MB) and put it in the project root. It must come from the same version of `src/grade_model.py`.
+
+**Run it** from the project root, with the venv active:
 
 ```bash
-python src/app.py                           # web page at http://127.0.0.1:7860
-python src/app.py --lan                     # also opens on a phone on the same Wi-Fi (prints the address)
-python src/predict.py front.jpg back.jpg    # command line; --save out/ keeps the crops
+python src/app.py --checkpoint best.pt                          # web page at http://127.0.0.1:7860
+python src/app.py --checkpoint best.pt --lan                    # also opens on a phone on the same Wi-Fi
+python src/predict.py front.jpg back.jpg --checkpoint best.pt   # command line; --save out/ keeps the crops
 ```
 
-Both need a trained model. They use the run in `runs/` with the best validation accuracy, or the file given with `--checkpoint`. `runs/` isn't in git, so share `best.pt` separately. It must come from the same version of `src/grade_model.py`.
+On the web page, add both photos and click *Grade this card*. Check that the green outlines follow the card's edges; if not, retake that photo. Press Ctrl+C in the terminal to stop the app.
+
+If you trained a model yourself, leave out `--checkpoint`: the run in `runs/` with the best validation accuracy is used.
+
+**How it works:**
 
 1. **Crop** (`src/photo_crops.py`): finds the card's outline, flattens it to 630x880 and paints the area outside the rounded corners dark, as in the training crops. Loose cards, cards in PSA slabs and plain PSA scans all work.
 2. **Predict** (`src/predict.py`): cuts the same corner crops as training and runs them through the same dataset code and `GradeNet`.
