@@ -37,3 +37,23 @@ To run on Google Colab:
 1. Zip the crops with `cd data/images && zip -qr ../../processed.zip processed`.
 2. Upload `processed.zip`, `data/crop_results.csv` and `data/updated_cert_results.csv` to `MyDrive/CardGraderCV/`.
 3. Open `colab_train.ipynb` with a T4 GPU runtime and run all the cells.
+
+### Grading your own card
+
+Take a photo of the front and one of the back, then use the web page or the command line:
+
+```bash
+python src/app.py                           # web page at http://127.0.0.1:7860
+python src/app.py --lan                     # also opens on a phone on the same Wi-Fi (prints the address)
+python src/predict.py front.jpg back.jpg    # command line; --save out/ keeps the crops
+```
+
+Both need a trained model. They use the run in `runs/` with the best validation accuracy, or the file given with `--checkpoint`. `runs/` isn't in git, so share `best.pt` separately. It must come from the same version of `src/grade_model.py`.
+
+1. **Crop** (`src/photo_crops.py`): finds the card's outline, flattens it to 630x880 and paints the area outside the rounded corners dark, as in the training crops. Loose cards, cards in PSA slabs and plain PSA scans all work.
+2. **Predict** (`src/predict.py`): cuts the same corner crops as training and runs them through the same dataset code and `GradeNet`.
+3. **Show** (`src/app.py`): the predicted grade, the most likely grades, the detected outline and any photo warnings.
+
+For a good photo, lay the card on a plain surface that contrasts with its border, shoot from straight above, fill most of the frame, and keep it sharp. The model was trained only on slab scans and grades blurry cards too low, so blurry photos get a warning. It can't tell if the card is upside down or if the front and back are swapped.
+
+On a phone, use the upload box and choose *Take Photo*. Browsers block the page's own camera button on `--lan` addresses because they aren't HTTPS. If the phone can't connect, allow incoming connections for Python when macOS asks (System Settings > Network > Firewall).

@@ -9,3 +9,7 @@ python-dotenv>=1.0
 # training (left unpinned so Colab keeps its preinstalled CUDA build of torch)
 torch
 torchvision
+
+# grading your own photos (src/app.py, src/predict.py)
+gradio>=6.0
+pillow-heif>=1.0
