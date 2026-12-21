@@ -71,7 +71,7 @@ python src/predict.py front.jpg back.jpg --checkpoint best.pt   # command line; 
 
 On the web page, add both photos and click *Grade this card*. Check that the green outlines follow the card's edges; if not, retake that photo. Press Ctrl+C in the terminal to stop the app.
 
-If you trained a model yourself, leave out `--checkpoint`: the run in `runs/` with the best validation accuracy is used.
+If you trained a model yourself, leave out `--checkpoint`: the run in `runs/` with the lowest validation MAE is used (the same measure `train_grade.py` uses to pick its best epoch). Models trained before the switch to ordinal grading (December 2026) no longer load.
 
 **How it works:**
 

@@ -24,7 +24,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from grade_data import NUM_CLASSES, CardGradeDataset, load_splits
-from grade_model import GradeNet
+from grade_model import GradeNet, confidence, decode, grade_probs, ordinal_loss
 
 
 def parse_args():
@@ -37,7 +37,7 @@ def parse_args():
     p.add_argument("--lr", type=float, default=3e-4, help="head learning rate")
     p.add_argument("--backbone-lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--label-smoothing", type=float, default=0.05)
+    p.add_argument("--no-class-weights", action="store_true")
     p.add_argument("--patience", type=int, default=6, help="early-stopping epochs")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--device", default="auto", help="auto, cuda, mps or cpu")
@@ -76,16 +76,52 @@ def metrics_from_confusion(cm):
         "n": n,
     }
 
+def ece(conf, correct, bins=10):
+    """Expected calibration error: |accuracy - mean confidence| per bin, averaged."""
+    total = 0.0
+    edges = torch.linspace(0, 1, bins + 1)
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (conf > lo) & (conf <= hi)
+        if m.any():
+            total += m.float().mean().item() * abs(correct[m].float().mean().item() - conf[m].mean().item())
+    return total
+
+def nll(logits, y, temperature=1.0):
+    p = grade_probs(logits, temperature).gather(1, y[:, None]).clamp(min=1e-8)
+    return -p.log().mean()
+
+def fit_temperature(logits, y):
+    log_t = torch.zeros((), requires_grad=True)       # optimize log T so T stays > 0
+    opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=100)
+    def closure():
+        opt.zero_grad()
+        loss = nll(logits, y, log_t.exp())
+        loss.backward()
+        return loss
+    opt.step(closure)
+    return log_t.exp().item()
+
 
 @torch.no_grad()
-def evaluate(model, loader, device):
+def collect_logits(model, loader, device, use_amp):
     model.eval()
-    cm = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
+    outs, ys = [], []
     for corners, cards, y in loader:
-        pred = model(corners.to(device), cards.to(device)).argmax(1).cpu()
-        for t, p in zip(y.tolist(), pred.tolist()):
-            cm[t, p] += 1
-    return metrics_from_confusion(cm), cm
+        with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            lg = model(corners.to(device), cards.to(device))
+        outs.append(lg.float().cpu())
+        ys.append(y)
+    return torch.cat(outs), torch.cat(ys)
+
+def score(logits, y, temperature=1.0):
+    pred = decode(logits)
+    cm = torch.bincount(y * NUM_CLASSES + pred, minlength=NUM_CLASSES ** 2).view(NUM_CLASSES, NUM_CLASSES)
+    m = metrics_from_confusion(cm)
+    c = confidence(logits, temperature)
+    m["nll"] = nll(logits, y, temperature).item()
+    m["ece_exact"] = ece(c["p_exact"], pred == y)
+    m["ece_within1"] = ece(c["p_within1"], (pred - y).abs() <= 1)
+    return m, cm
 
 
 def make_loader(rows, processed, train, args, device):
@@ -115,6 +151,9 @@ def main():
     weights = torch.tensor([1 / math.sqrt(counts[c]) if counts[c] else 0.0
                             for c in range(NUM_CLASSES)])
     weights = weights / weights[weights > 0].mean()
+    if args.no_class_weights:
+        weights = torch.ones(NUM_CLASSES)
+    weights = weights.to(device)
     majority = counts.most_common(1)[0][0]
     val_majority_acc = sum(r["grade"] - 1 == majority for r in split["val"]) / len(split["val"])
     print(f"majority-class baseline (always PSA {majority + 1}): val acc {val_majority_acc:.3f}")
@@ -123,7 +162,6 @@ def main():
     val_loader = make_loader(split["val"], processed, False, args, device)
 
     model = GradeNet(pretrained=True).to(device)
-    criterion = nn.CrossEntropyLoss(weight=weights.to(device), label_smoothing=args.label_smoothing)
     optimizer = torch.optim.AdamW(model.param_groups(args.backbone_lr, args.lr),
                                   weight_decay=args.weight_decay)
     steps_per_epoch = len(train_loader)
@@ -135,7 +173,7 @@ def main():
         return 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, total - warmup)))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     run_dir = Path(args.out) / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -145,7 +183,7 @@ def main():
     log.writerow(["epoch", "train_loss", "train_acc", "val_acc", "val_within1", "val_mae",
                   "val_macro_f1", "seconds"])
 
-    best_acc, best_epoch = -1.0, 0
+    best_mae, best_epoch = float("inf"), 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         t0 = time.time()
@@ -154,17 +192,18 @@ def main():
             corners, cards, y = corners.to(device), cards.to(device), y.to(device)
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 logits = model(corners, cards)
-                loss = criterion(logits, y)
+                loss = ordinal_loss(logits, y, weights)
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
             loss_sum += loss.item() * len(y)
-            correct += (logits.argmax(1) == y).sum().item()
+            correct += (decode(logits) == y).sum().item()
             seen += len(y)
 
-        val, val_cm = evaluate(model, val_loader, device)
+        val_logits, val_y = collect_logits(model, val_loader, device, use_amp)
+        val, val_cm = score(val_logits, val_y)
         secs = time.time() - t0
         log.writerow([epoch, f"{loss_sum / seen:.4f}", f"{correct / seen:.4f}", f"{val['acc']:.4f}",
                       f"{val['within1']:.4f}", f"{val['mae']:.4f}", f"{val['macro_f1']:.4f}", f"{secs:.0f}"])
@@ -173,8 +212,8 @@ def main():
               f"val acc {val['acc']:.3f} within1 {val['within1']:.3f} mae {val['mae']:.2f} "
               f"f1 {val['macro_f1']:.3f} | {secs:.0f}s")
 
-        if val["acc"] > best_acc:
-            best_acc, best_epoch = val["acc"], epoch
+        if val["mae"] < best_mae:
+            best_mae, best_epoch = val["mae"], epoch
             torch.save({"model": {k: v.cpu() for k, v in model.state_dict().items()},
                         "epoch": epoch, "val": val, "args": vars(args)}, run_dir / "best.pt")
         elif epoch - best_epoch >= args.patience:
@@ -184,22 +223,31 @@ def main():
 
     ckpt = torch.load(run_dir / "best.pt", map_location="cpu")
     model.load_state_dict(ckpt["model"])
-    results = {"best_epoch": best_epoch, "val_majority_acc": val_majority_acc}
-    results["val"], cm = evaluate(model, val_loader, device)
+
+    val_logits, val_y = collect_logits(model, val_loader, device, use_amp)
+    T = fit_temperature(val_logits, val_y)
+    results = {"best_epoch": best_epoch, "val_majority_acc": val_majority_acc, "temperature": T}
+    results["val_before_T"], _ = score(val_logits, val_y, 1.0)
+    results["val_after_T"], cm = score(val_logits, val_y, T)
     results["val_confusion"] = cm.tolist()
+
+    ckpt["temperature"] = T
+    torch.save(ckpt, run_dir / "best.pt")
+
     if args.eval_test:
         test_loader = make_loader(split["test"], processed, False, args, device)
-        results["test"], cm = evaluate(model, test_loader, device)
+        test_logits, test_y = collect_logits(model, test_loader, device, use_amp)
+        results["test_before_T"], _ = score(test_logits, test_y, 1.0)
+        results["test_after_T"], cm = score(test_logits, test_y, T)
         results["test_confusion"] = cm.tolist()
     (run_dir / "metrics.json").write_text(json.dumps(results, indent=2))
 
-    print(f"\nbest epoch {best_epoch}: val {results['val']}")
+    print(f"\nbest epoch {best_epoch}, T = {T:.2f}")
+    print(f"val before T: {results['val_before_T']}")
+    print(f"val after  T: {results['val_after_T']}")
     if args.eval_test:
-        print(f"test {results['test']}")
-    print("val confusion (rows = true PSA 1..10, cols = predicted):")
-    for g, row in enumerate(results["val_confusion"], 1):
-        print(f"  {g:2d} " + " ".join(f"{v:4d}" for v in row))
-    print(f"saved to {run_dir}")
+        print(f"test before T: {results['test_before_T']}")
+        print(f"test after  T: {results['test_after_T']}")
 
 
 if __name__ == "__main__":

@@ -73,7 +73,10 @@ def build(grader):
         button = gr.Button("Grade this card", variant="primary", size="lg")
         with gr.Row():
             text = gr.Markdown(visible=False)
-            label = gr.Label(label="Most likely grades", num_top_classes=4, visible=False)
+            # no heading: it would name the top bar, which isn't always the predicted grade
+            # (the model predicts the grade the card most likely reaches)
+            label = gr.Label(label="Probability of each grade", num_top_classes=4, show_heading=False,
+                             visible=False)
         gallery = gr.Gallery(label="What was cropped", columns=4, height="auto", object_fit="contain",
                              visible=False)
         gr.Markdown(DISCLAIMER)
@@ -95,7 +98,7 @@ def lan_address():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", help="trained best.pt (default: best validation accuracy in runs/)")
+    p.add_argument("--checkpoint", help="trained best.pt (default: lowest validation MAE in runs/)")
     p.add_argument("--device", default="auto", help="auto, cuda, mps or cpu")
     p.add_argument("--port", type=int, default=7860)
     p.add_argument("--lan", action="store_true", help="let other devices on this network open the page")

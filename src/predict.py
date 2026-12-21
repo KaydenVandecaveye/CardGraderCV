@@ -24,8 +24,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pillow_heif import register_heif_opener
 
 from card_crops import SIDES, corner_crops
-from grade_data import NUM_CLASSES, CardGradeDataset
-from grade_model import GradeNet
+from grade_data import CardGradeDataset
+from grade_model import GradeNet, confidence, grade_probs
 from photo_crops import CardNotFound, draw_outline, flatten_card
 from train_grade import pick_device
 
@@ -35,21 +35,14 @@ RUNS = Path(__file__).resolve().parents[1] / "runs"
 
 @dataclass
 class Prediction:
-    grade: int               # most likely PSA grade, 1-10
+    grade: int               # predicted PSA grade, 1-10
     probs: list              # probability of each grade, 1 first
     expected: float          # probability-weighted average grade
+    confidence: float        # probability of exactly the predicted grade
+    within_one: float        # probability that the true grade is within one of it
     cards: dict              # side -> flattened 630x880 card (BGR)
     outlines: dict           # side -> photo with the detected card outlined (BGR)
     warnings: list           # photo problems worth telling the user about
-
-    @property
-    def confidence(self):
-        return self.probs[self.grade - 1]
-
-    @property
-    def within_one(self):
-        """Probability that the true grade is within one of the predicted grade."""
-        return sum(self.probs[max(0, self.grade - 2):self.grade + 1])
 
 
 def load_photo(path):
@@ -62,16 +55,18 @@ def load_photo(path):
 
 
 def best_checkpoint(runs=RUNS):
-    """best.pt of the run with the highest validation accuracy."""
+    """best.pt of the run with the lowest validation MAE (how train_grade.py picks its best
+    epoch). Only runs from the current train_grade.py count: older ones are a different model."""
     scored = []
     for metrics in Path(runs).glob("*/metrics.json"):
         ckpt = metrics.parent / "best.pt"
-        if ckpt.exists():
-            scored.append((json.loads(metrics.read_text())["val"]["acc"], ckpt))
+        val = json.loads(metrics.read_text()).get("val_after_T")
+        if ckpt.exists() and val:
+            scored.append((val["mae"], ckpt))
     if not scored:
-        raise FileNotFoundError(f"No trained model in {runs}. Train one with src/train_grade.py, or "
+        raise FileNotFoundError(f"No model from the current src/train_grade.py in {runs}. Train one, or "
                                 "pass --checkpoint path/to/best.pt")
-    return max(scored)[1]
+    return min(scored)[1]
 
 
 class CardGrader:
@@ -88,14 +83,19 @@ class CardGrader:
             raise RuntimeError(f"{self.checkpoint} was trained with a different GradeNet than the one in "
                                "src/grade_model.py. Use a checkpoint that matches this code.") from e
         self.model.to(self.device).eval()
+        self.temperature = float(ckpt.get("temperature", 1.0))   # fitted on val by train_grade.py
 
     @torch.no_grad()
     def grade_crops(self, processed_dir, folder):
-        """Grade probabilities for one folder of crops in the training layout."""
+        """Grade one folder of crops in the training layout. Decoding uses grade_model's own
+        functions, so it stays the same as in training and evaluation."""
         ds = CardGradeDataset([{"folder": folder, "grade": 1}], processed_dir, train=False)
         *inputs, _ = ds[0]                                # the label is a placeholder
-        logits = self.model(*(x[None].to(self.device) for x in inputs))
-        return logits.softmax(1)[0].cpu().tolist()
+        logits = self.model(*(x[None].to(self.device) for x in inputs)).float().cpu()
+        c = confidence(logits, self.temperature)
+        return dict(grade=int(c["pred"][0]), probs=grade_probs(logits, self.temperature)[0].tolist(),
+                    expected=float(c["expected"][0]), confidence=float(c["p_exact"][0]),
+                    within_one=float(c["p_within1"][0]))
 
     def grade(self, front, back):
         """Grade a card from its front and back photos (BGR arrays).
@@ -111,11 +111,9 @@ class CardGrader:
 
         with tempfile.TemporaryDirectory() as tmp:
             save_crops({s: f.card for s, f in flat.items()}, Path(tmp) / "card")
-            probs = self.grade_crops(tmp, "card")
+            scores = self.grade_crops(tmp, "card")
         return Prediction(
-            grade=int(np.argmax(probs)) + 1,
-            probs=probs,
-            expected=float(np.dot(probs, np.arange(1, NUM_CLASSES + 1))),
+            **scores,
             cards={s: f.card for s, f in flat.items()},
             outlines={s: draw_outline(photos[s], f.quad) for s, f in flat.items()},
             warnings=[w for f in flat.values() for w in f.warnings])
@@ -135,7 +133,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("front")
     p.add_argument("back")
-    p.add_argument("--checkpoint", help="trained best.pt (default: best validation accuracy in runs/)")
+    p.add_argument("--checkpoint", help="trained best.pt (default: lowest validation MAE in runs/)")
     p.add_argument("--device", default="auto", help="auto, cuda, mps or cpu")
     p.add_argument("--save", help="folder for the crops and the photos with the card outlined")
     args = p.parse_args()
@@ -148,8 +146,8 @@ def main():
 
     print(f"Predicted grade: PSA {result.grade}  ({result.confidence:.0%} sure, "
           f"{result.within_one:.0%} within one grade)")
-    print("Most likely: " + ", ".join(f"PSA {g} {result.probs[g - 1]:.0%}" for g in
-                                      sorted(range(1, NUM_CLASSES + 1), key=lambda g: -result.probs[g - 1])[:3]))
+    print("Highest probabilities: " + ", ".join(f"PSA {g} {result.probs[g - 1]:.0%}" for g in
+                                      sorted(range(1, len(result.probs) + 1), key=lambda g: -result.probs[g - 1])[:3]))
     for w in result.warnings:
         print(f"Note: {w}")
     if args.save:
